@@ -214,10 +214,18 @@ func (p *LocalRunsc) CheckManifest(_ context.Context, platform string, capabilit
 	return nil
 }
 
+// subnetSpan is how many distinct /30s allocSubnet hands out of SandboxCIDR:
+// 64 /30s per third octet across 250 third octets, which stays inside the /16.
+const subnetSpan = 64 * 250
+
 // allocSubnet hands out a fresh /30 (host .1, guest .2) each call — resume gets
 // a NEW IP (the ID-reference model / health and reclamation IP-as-epoch). It skips IPs already held (inUse), so a
 // freshly-restarted process cannot hand a new sandbox an IP a survivor adopted
 // (atomic transition rollback). <sandbox /16>.<hi>.<lo*4>/30.
+//
+// A full table returns an error and releases p.mu. freeIP takes the same lock;
+// holding it across a retry would leave every teardown blocked, so the table
+// could never shrink.
 //
 // The /16 comes from `internal/ruleset`, NOT a literal here, for correctness rather
 // than tidiness: the L0 floor names the same /16 in its sibling-address set.
@@ -225,23 +233,24 @@ func (p *LocalRunsc) CheckManifest(_ context.Context, platform string, capabilit
 // host still routes between two /30s, as the network substrate suite measures. Two literals could drift,
 // and the drift hands out a /30 the floor does not cover: a silently reachable
 // sibling. One fact belongs in one leaf package.
-func (p *LocalRunsc) allocSubnet() (hostIP, guestIP string) {
+func (p *LocalRunsc) allocSubnet() (hostIP, guestIP string, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	oct := ruleset.SandboxCIDR.Addr().As4()
-	for {
+	for tried := 0; tried < subnetSpan; tried++ {
 		seq := p.ipSeq
 		p.ipSeq++
-		block := seq % 16000 // keep within the /16 (64 /30s per third octet)
+		block := seq % subnetSpan // keep within the /16 (64 /30s per third octet)
 		third := (block / 64) % 256
 		base := (block % 64) * 4
 		hostIP = fmt.Sprintf("%d.%d.%d.%d", oct[0], oct[1], third, base+1)
 		guestIP = fmt.Sprintf("%d.%d.%d.%d", oct[0], oct[1], third, base+2)
 		if !p.inUse[guestIP] {
 			p.inUse[guestIP] = true
-			return hostIP, guestIP
+			return hostIP, guestIP, nil
 		}
 	}
+	return "", "", fmt.Errorf("runtime: sandbox /30 address space exhausted (%d in use)", subnetSpan)
 }
 
 func (p *LocalRunsc) freeIP(guestIP string) {
@@ -277,7 +286,10 @@ func (p *LocalRunsc) Launch(ctx context.Context, spec LaunchSpec) (_ *Placement,
 	if spec.ProcessRetention < 0 {
 		return nil, fmt.Errorf("runtime: process retention must not be negative")
 	}
-	hostIP, guestIP := p.allocSubnet()
+	hostIP, guestIP, err := p.allocSubnet()
+	if err != nil {
+		return nil, err
+	}
 	h := namesFor(spec.Sandbox)
 	h.guestIP = guestIP
 	h.gatewayIP = hostIP // the /30's host side IS this sandbox's gateway
