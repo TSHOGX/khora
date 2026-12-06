@@ -186,6 +186,56 @@ func TestPlacementLossPausesLogicalProcesses(t *testing.T) {
 	}
 }
 
+// pauseRaceStore commits one newer output cursor before the placement-loss
+// pause write, which is the interleaving of an in-flight process stream.
+type pauseRaceStore struct {
+	store.Store
+	advanced bool
+}
+
+func (p *pauseRaceStore) UpdateProcess(ctx context.Context, proc model.Process) error {
+	if !p.advanced && proc.State == model.ProcessPaused {
+		p.advanced = true
+		cur, err := p.Store.GetProcess(ctx, proc.ID)
+		if err != nil {
+			return err
+		}
+		cur.OutputCursor.Sequence += 3
+		if err := p.Store.UpdateProcess(ctx, cur); err != nil {
+			return err
+		}
+	}
+	return p.Store.UpdateProcess(ctx, proc)
+}
+
+func TestPlacementLossPauseSurvivesCursorAdvance(t *testing.T) {
+	ctx := context.Background()
+	m, st, _, _ := mountFixture(t)
+	m.deps.Store = &pauseRaceStore{Store: st}
+	sid, err := m.Create(ctx, CreateSpec{Template: "bare"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pl, err := st.GetPlacement(ctx, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proc := model.Process{ID: "proc_live", Sandbox: sid, PlacementEpoch: pl.Epoch, PID: 42, State: model.ProcessRunning, StartedAt: time.Now(), OutputCursor: model.ProcessOutputCursor("proc_live", pl.Epoch, 4)}
+	if err := st.CreateProcess(ctx, proc); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Pause(ctx, sid); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetProcess(ctx, proc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != model.ProcessPaused || got.PID != 0 || got.OutputCursor.Sequence != 7 {
+		t.Fatalf("process after pause = %+v; want paused, pid 0, cursor 7", got)
+	}
+}
+
 func TestSandboxCreateIdempotencyConvergesAndConflicts(t *testing.T) {
 	ctx := context.Background()
 	m, st, _, _ := mountFixture(t)
