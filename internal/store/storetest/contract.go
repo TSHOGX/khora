@@ -267,12 +267,45 @@ func testProcessCore(t *testing.T, mk Factory) {
 	if err := s.UpdateProcess(ctx, regressed); !errors.Is(err, store.ErrProcessConflict) {
 		t.Fatalf("regressed process cursor = %v; want ErrProcessConflict", err)
 	}
+	// A placement-loss pause carries the cursor from its list snapshot. An
+	// output frame can commit a newer cursor before that write. The pause
+	// still has to land, and it must not rewind the cursor a subscriber holds.
+	live := model.Process{ID: "proc_pause", Sandbox: "proc-sbx", PlacementEpoch: 1, PID: 11, State: model.ProcessRunning, StartedAt: now, OutputCursor: model.ProcessOutputCursor("proc_pause", 1, 2)}
+	if err := s.CreateProcess(ctx, live); err != nil {
+		t.Fatalf("create live process: %v", err)
+	}
+	advanced := live
+	advanced.OutputCursor.Sequence = 8
+	if err := s.UpdateProcess(ctx, advanced); err != nil {
+		t.Fatalf("advance live process cursor: %v", err)
+	}
+	stalePause := live
+	stalePause.State = model.ProcessPaused
+	stalePause.PID = 0
+	if err := s.UpdateProcess(ctx, stalePause); err != nil {
+		t.Fatalf("pause with a stale cursor = %v; want the pause to commit", err)
+	}
+	paused, err := s.GetProcess(ctx, live.ID)
+	if err != nil || paused.State != model.ProcessPaused || paused.PID != 0 || paused.OutputCursor.Sequence != 8 {
+		t.Fatalf("paused process = %+v, %v; want paused, pid 0, cursor 8", paused, err)
+	}
 	p = progressed
 	exited := now.Add(time.Second)
 	code := 0
 	p.State, p.ExitCode, p.ExitedAt = model.ProcessExited, &code, &exited
 	if err := s.UpdateProcess(ctx, p); err != nil {
 		t.Fatalf("exit process: %v", err)
+	}
+	// A pause must not replace an exit that already committed. The cursor
+	// exception is only for a process the placement loss still considers live.
+	exitPause := p
+	exitPause.State = model.ProcessPaused
+	exitPause.PID = 0
+	exitPause.ExitCode = nil
+	exitPause.ExitedAt = nil
+	exitPause.OutputCursor.Sequence = 0
+	if err := s.UpdateProcess(ctx, exitPause); !errors.Is(err, store.ErrProcessConflict) {
+		t.Fatalf("pause over an exited process = %v; want ErrProcessConflict", err)
 	}
 	// Terminal metadata is immutable once the exit has been observed. A replay
 	// may carry a newer output cursor, but it cannot replace the exit code or

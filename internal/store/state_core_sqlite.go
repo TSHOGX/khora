@@ -228,16 +228,8 @@ func (s *SQLite) UpdateProcess(ctx context.Context, p model.Process) error {
 	if err := p.Validate(); err != nil {
 		return err
 	}
-	encodedCursor, err := encodeCursor(p.OutputCursor)
-	if err != nil {
+	if _, err := encodeCursor(p.OutputCursor); err != nil {
 		return err
-	}
-	var exitArg, exitedArg any
-	if p.ExitCode != nil {
-		exitArg = *p.ExitCode
-	}
-	if p.ExitedAt != nil {
-		exitedArg = stateTime(*p.ExitedAt)
 	}
 	return s.tx(ctx, func(t *sql.Tx) error {
 		var sandbox, startKey, startHash, state, cursorRaw string
@@ -271,10 +263,22 @@ func (s *SQLite) UpdateProcess(ctx context.Context, p model.Process) error {
 			return fmt.Errorf("store: decode process cursor: %w", err)
 		}
 		old.OutputCursor = oldCursor
-		if err := validateProcessUpdate(old, p); err != nil {
+		merged := preservePauseCursor(old, p)
+		if err := validateProcessUpdate(old, merged); err != nil {
 			return err
 		}
-		_, err = t.Exec(`UPDATE processes SET pid=?, state=?, exit_code=?, exited_at=?, output_cursor=? WHERE id=?`, p.PID, string(p.State), exitArg, exitedArg, encodedCursor, string(p.ID))
+		encodedCursor, err := encodeCursor(merged.OutputCursor)
+		if err != nil {
+			return err
+		}
+		var exitArg, exitedArg any
+		if merged.ExitCode != nil {
+			exitArg = *merged.ExitCode
+		}
+		if merged.ExitedAt != nil {
+			exitedArg = stateTime(*merged.ExitedAt)
+		}
+		_, err = t.Exec(`UPDATE processes SET pid=?, state=?, exit_code=?, exited_at=?, output_cursor=? WHERE id=?`, merged.PID, string(merged.State), exitArg, exitedArg, encodedCursor, string(merged.ID))
 		return err
 	})
 }
