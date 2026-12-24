@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/TSHOGX/khora/internal/ruleset"
 )
@@ -476,7 +477,10 @@ func TestRestartedAllocatorSkipsAnAdoptedSurvivorsIP(t *testing.T) {
 	// (Adopt calls markInUse after rediscovering the endpoint). Taken from the
 	// allocator itself so it is genuinely an address this instance hands out.
 	rewind(0)
-	survivorHost, survivorIP := p.allocSubnet()
+	survivorHost, survivorIP, err := p.allocSubnet()
+	if err != nil {
+		t.Fatal(err)
+	}
 	p.freeIP(survivorIP) // the fresh process never allocated it — it ADOPTED it...
 	p.markInUse(survivorIP)
 
@@ -491,7 +495,10 @@ func TestRestartedAllocatorSkipsAnAdoptedSurvivorsIP(t *testing.T) {
 	// sharing a subnet, and at least one transport endpoint resolving to the wrong
 	// guest — with no error raised anywhere.
 	rewind(0)
-	_, fresh := p.allocSubnet()
+	_, fresh, err := p.allocSubnet()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if fresh == survivorIP {
 		t.Fatalf("allocSubnet handed a new sandbox %s, which an adopted survivor holds (atomic transition rollback: a restarted allocator must skip IPs Adopt marked in use)", fresh)
 	}
@@ -502,7 +509,11 @@ func TestRestartedAllocatorSkipsAnAdoptedSurvivorsIP(t *testing.T) {
 	p.freeIP(survivorIP)
 	p.freeIP(fresh)
 	rewind(0)
-	if _, reissued := p.allocSubnet(); reissued != survivorIP {
+	_, reissued, err := p.allocSubnet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reissued != survivorIP {
 		t.Errorf("after freeIP(%s) the allocator returned %s instead — a released IP must return to circulation", survivorIP, reissued)
 	}
 }
@@ -529,8 +540,11 @@ func TestEveryAllocatedSubnetLiesInsideTheFloorsSiblingCIDR(t *testing.T) {
 	p.mu.Lock()
 	p.ipSeq = 0
 	p.mu.Unlock()
-	for i := 0; i < 16000; i++ {
-		hostIP, guestIP := p.allocSubnet()
+	for i := 0; i < subnetSpan; i++ {
+		hostIP, guestIP, err := p.allocSubnet()
+		if err != nil {
+			t.Fatalf("allocation %d: %v", i, err)
+		}
 		p.freeIP(guestIP)
 		for _, ip := range []string{hostIP, guestIP} {
 			a, perr := netip.ParseAddr(ip)
@@ -548,6 +562,54 @@ func TestEveryAllocatedSubnetLiesInsideTheFloorsSiblingCIDR(t *testing.T) {
 		if want := incLastOctet(t, hostIP); guestIP != want {
 			t.Fatalf("seq %d: host=%s guest=%s; guest must be host+1", i, hostIP, guestIP)
 		}
+	}
+}
+
+// Filling every /30 must return an error and release the allocator lock.
+// The previous scan looped until it found a free address, and it held p.mu
+// the whole time. freeIP takes that same lock, so a full table left every
+// teardown blocked and the table could never shrink.
+func TestAllocSubnetExhaustionReturnsAndReleasesTheLock(t *testing.T) {
+	base := t.TempDir()
+	p, err := NewLocalRunsc(base+"/root", base+"/state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	p.ipSeq = 0
+	p.mu.Unlock()
+
+	held := make([]string, 0, subnetSpan)
+	for i := 0; i < subnetSpan; i++ {
+		_, guestIP, aerr := p.allocSubnet()
+		if aerr != nil {
+			t.Fatalf("allocation %d: %v", i, aerr)
+		}
+		held = append(held, guestIP)
+	}
+	if _, _, aerr := p.allocSubnet(); aerr == nil {
+		t.Fatal("allocation past the /30 space returned an address")
+	}
+
+	// The failed scan must have dropped p.mu. freeIP blocks on that lock;
+	// if the scan still held it, this call would deadlock the test.
+	done := make(chan struct{})
+	go func() {
+		p.freeIP(held[0])
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("freeIP blocked after address-space exhaustion; allocSubnet still holds p.mu")
+	}
+
+	_, guestIP, aerr := p.allocSubnet()
+	if aerr != nil {
+		t.Fatal(aerr)
+	}
+	if guestIP != held[0] {
+		t.Fatalf("released %s, next allocation returned %s", held[0], guestIP)
 	}
 }
 
