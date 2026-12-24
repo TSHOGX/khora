@@ -84,6 +84,10 @@ func (m *Mediator) pauseProcessRecords(ctx context.Context, id model.SandboxID, 
 		if (p.State != model.ProcessRunning && p.State != model.ProcessStarting) || p.PlacementEpoch != epoch {
 			continue
 		}
+		// The snapshot can be stale: an output frame may have advanced the cursor
+		// after ListProcesses. UpdateProcess still commits this pause and keeps
+		// the newer cursor. Rejecting it would leave the row running after the
+		// placement is gone, and a later loss of a new epoch would skip it.
 		p.State = model.ProcessPaused
 		p.PID = 0
 		if err := m.deps.Store.UpdateProcess(ctx, p); err != nil {

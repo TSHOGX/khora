@@ -15,6 +15,24 @@ import (
 // decision while holding their respective write critical sections. Callers
 // receive the existing process-conflict sentinel; no backend-specific error
 // or diagnostic text is part of the contract.
+// preservePauseCursor lets a placement-loss pause commit when an output frame
+// advanced the cursor after the caller snapshotted the row. The pause has to
+// win: the placement is already gone, and a conflict leaves the process
+// running under a dead PID. The stored cursor is kept when it is ahead, so
+// the pause does not rewind a subscriber.
+func preservePauseCursor(old, next model.Process) model.Process {
+	if next.State != model.ProcessPaused || next.PID != 0 {
+		return next
+	}
+	if old.State != model.ProcessRunning && old.State != model.ProcessStarting {
+		return next
+	}
+	if next.OutputCursor.Sequence < old.OutputCursor.Sequence {
+		next.OutputCursor = old.OutputCursor
+	}
+	return next
+}
+
 func validateProcessUpdate(old, next model.Process) error {
 	if next.OutputCursor.Sequence < old.OutputCursor.Sequence {
 		return ErrProcessConflict
